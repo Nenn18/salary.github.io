@@ -260,10 +260,10 @@
     <div class="row"><label>介護保険料率（全体）</label><input type="number" step="0.01" data-s="careRate"><span class="unit">%</span></div>
     <div class="row"><label>厚生年金保険料率（全体）</label><input type="number" step="0.01" data-s="pensionRate"><span class="unit">%</span></div>
     <div class="row"><label>雇用保険料率（本人負担）<small>2026年度 一般の事業 0.5%</small></label><input type="number" step="0.01" data-s="employmentRate"><span class="unit">%</span></div>
-    <div class="row"><label>勤務時間の端数処理<small>時給制で、時間を0.01時間単位に丸めてから時給をかける</small></label>
+    <div class="row"><label>勤務時間の端数処理<small>自動：2026年11月支給分までは0.01時間単位で切り上げ、12月支給分からは分単位で計算</small></label>
       <select data-s="hourRounding" class="set-select">
-        <option value="ceil">切り上げ</option><option value="round">四捨五入</option>
-        <option value="floor">切り捨て</option><option value="none">しない（分単位）</option>
+        <option value="auto">自動（支給月で切替）</option><option value="none">しない（分単位）</option><option value="ceil">切り上げ</option>
+        <option value="round">四捨五入</option><option value="floor">切り捨て</option>
       </select><span class="unit"></span></div>
     <div class="row"><label>自分が扶養している人数<small>普通は0人</small></label><input type="number" data-s="dependents"><span class="unit">人</span></div>
   </div>
@@ -362,7 +362,10 @@ const DEFAULT_SETTINGS = {
   careRate: 1.62,       // 介護保険（40〜64歳）
   pensionRate: 18.3,    // 厚生年金（固定）
   employmentRate: 0.5,  // 雇用保険 労働者負担（令和8年度 一般の事業）
-  hourRounding: 'ceil',   // 勤務時間の端数処理（0.01時間単位で切り上げ）。明細の 52:47→105,580円 に合わせた（Claudeが追加）
+  // =============== Claudeが編集しました。 ===============
+  // 勤務時間の端数処理。'auto'=支給月で自動切り替え（roundingFor() を参照）
+  hourRounding: 'auto',
+  roundingV: 3,         // 端数処理の既定値を切り替え済みかの印
   dependents: 0
 };
 
@@ -409,6 +412,12 @@ function yearData(y = state.year) {
     if (!('workStyle' in stored)) s.workStyle = used.size > 1 ? 'both' : (used.size === 1 ? [...used][0] : (s.defaultMode || 'part'));
   }
   delete s.defaultMode;
+  // =============== Claudeが編集しました。 ===============
+  // 以前の既定値（切り上げ／しない）で保存されている年を、1回だけ「自動」に切り替える
+  if (stored.roundingV !== 3) {
+    if (['ceil', 'none'].includes(s.hourRounding)) s.hourRounding = 'auto';
+    s.roundingV = 3;
+  }
   DB[y].settings = s;
   return DB[y];
 }
@@ -446,7 +455,15 @@ function parseHM(str) {
 // =============== Claudeが編集しました。 ===============
 // 時間(小数)を 0.01時間単位に丸める。mode: 'ceil'=切り上げ / 'round'=四捨五入 / 'floor'=切り捨て / 'none'=分単位そのまま
 // 小数の誤差を避けるため「分(整数)」に直してから計算する（1分 = 5/3 ×0.01時間）
-function roundHours(hours, mode = 'ceil') {
+// =============== Claudeが編集しました。 ===============
+// 「自動」のときの端数処理。勤怠管理の変更に合わせ、2026年12月支給分から計算式を変える
+//   2026年11月支給分まで：0.01時間単位で切り上げ（例 52:47 → 52.79h → 105,580円）
+//   2026年12月支給分から：分単位のまま計算       （例 105:26 → 210,867円）
+function roundingFor(y, p, setting) {
+  if (setting !== 'auto') return setting;
+  return Number(y) * 12 + parseInt(p, 10) >= 2026 * 12 + 12 ? 'none' : 'ceil';
+}
+function roundHours(hours, mode = 'none') {
   const min = Math.round(num(hours) * 60);
   if (mode === 'none') return min / 60;
   const f = mode === 'round' ? Math.round : mode === 'floor' ? Math.floor : Math.ceil;
@@ -543,10 +560,10 @@ function calcPeriod(y, p, rec = {}, mode = activeModes(y)[0]) {   // mode = こ�
       r.auto.overtimePay = monthly > 0 && sched > 0 ? Math.round(monthly * 1.25 * otMin / (sched * 60)) : 0;
     } else {
       // 時給制（アルバイト明細の計算方法に合わせたもの）：
-      //   基本給      ＝ 時給 × 勤務時間（残業込み・0.01時間単位に端数処理）… 例 52:47 → 52.79h × 2000 = 105,580円
+      //   基本給      ＝ 時給 × 勤務時間（残業込み。時間の端数処理は支給月で変わる → roundingFor()）、1円未満四捨五入
       //   普通残業手当 ＝ 時給 × 0.25 × 残業分 ÷ 60（1円未満四捨五入）    … 例 2分 → 16.67 → 17円
       const wage = num(P.hourly);
-      const workH = roundHours(rec.workHours, s.hourRounding);
+      const workH = roundHours(rec.workHours, roundingFor(y, p, s.hourRounding));
       r.auto.baseSalary = wage > 0 ? Math.round(wage * workH) : 0;
       r.auto.overtimePay = wage > 0 ? Math.round(wage * otMin / 240) : 0;           // ×0.25÷60 ＝ ÷240（整数で計算）
     }
